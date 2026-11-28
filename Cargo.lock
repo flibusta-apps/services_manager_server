@@ -2472,7 +2472,7 @@ dependencies = [
  "aes-gcm",
  "axum",
  "axum-prometheus",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hkdf",
  "hmac",
