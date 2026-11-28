@@ -38,14 +38,14 @@ pub async fn run_migrations(pool: &PgPool) {
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.set_locking(false);
     backfill_migrator(&migrator)
-        .run_direct(&mut *conn)
+        .run(&mut *conn)
         .await
         .expect("Failed to run migrations before token backfill");
     backfill_token_encryption(&mut conn)
         .await
         .expect("Failed to backfill legacy token encryption");
     migrator
-        .run_direct(&mut *conn)
+        .run(&mut *conn)
         .await
         .expect("Failed to run migrations");
     conn.unlock()

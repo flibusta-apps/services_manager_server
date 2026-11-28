@@ -1,5 +1,5 @@
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, Generate, KeyInit},
     Aes256Gcm, Key, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -39,7 +39,7 @@ static TOKEN_CRYPTO: once_cell::sync::Lazy<TokenCrypto> = once_cell::sync::Lazy:
     );
     let (enc_key, hmac_key) = derive_subkeys(&master);
     TokenCrypto {
-        enc_key: *Key::<Aes256Gcm>::from_slice(&enc_key),
+        enc_key: enc_key.into(),
         hmac_key,
     }
 });
@@ -51,15 +51,16 @@ pub fn init() {
 
 const NONCE_LEN: usize = 12;
 
-fn checked_nonce(nonce: &[u8]) -> Result<&Nonce<<Aes256Gcm as AeadCore>::NonceSize>, String> {
-    if nonce.len() != NONCE_LEN {
-        return Err(format!(
+type TokenNonce = Nonce<<Aes256Gcm as AeadCore>::NonceSize>;
+
+fn checked_nonce(nonce: &[u8]) -> Result<&TokenNonce, String> {
+    nonce.try_into().map_err(|_| {
+        format!(
             "invalid nonce length: expected {}, got {}",
             NONCE_LEN,
             nonce.len()
-        ));
-    }
-    Ok(Nonce::from_slice(nonce))
+        )
+    })
 }
 
 pub struct EncryptedToken {
@@ -69,7 +70,7 @@ pub struct EncryptedToken {
 
 pub fn encrypt_token(plaintext: &str) -> EncryptedToken {
     let cipher = Aes256Gcm::new(&TOKEN_CRYPTO.enc_key);
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let nonce = TokenNonce::generate();
     let ciphertext = cipher
         .encrypt(&nonce, plaintext.as_bytes())
         .expect("AES-256-GCM encryption must not fail");
@@ -80,7 +81,15 @@ pub fn encrypt_token(plaintext: &str) -> EncryptedToken {
 }
 
 pub fn decrypt_token(ciphertext: &[u8], nonce: &[u8]) -> Result<String, String> {
-    let cipher = Aes256Gcm::new(&TOKEN_CRYPTO.enc_key);
+    decrypt_token_with_key(&TOKEN_CRYPTO.enc_key, ciphertext, nonce)
+}
+
+fn decrypt_token_with_key(
+    key: &Key<Aes256Gcm>,
+    ciphertext: &[u8],
+    nonce: &[u8],
+) -> Result<String, String> {
+    let cipher = Aes256Gcm::new(key);
     let nonce = checked_nonce(nonce)?;
     let plaintext = cipher
         .decrypt(nonce, ciphertext)
@@ -99,12 +108,7 @@ pub fn hmac_token(plaintext: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    // These tests exercise `derive_subkeys` directly since it's a pure
-    // function with no dependency on the env-backed `CONFIG`/`TOKEN_CRYPTO`
-    // lazy statics, which would require `TOKEN_ENC_KEY` to be set process-wide
-    // before any test runs. Full encrypt/decrypt/hmac round-trip coverage
-    // through the real `TOKEN_CRYPTO` singleton is exercised by the
-    // integration smoke test against a running server instead.
+    // Use fixed test keys instead of the env-backed CONFIG/TOKEN_CRYPTO singleton.
 
     #[test]
     fn nonce_length_is_checked() {
@@ -112,6 +116,21 @@ mod tests {
         assert!(checked_nonce(&[0u8; 11]).is_err());
         assert!(checked_nonce(&[0u8; 13]).is_err());
         assert!(checked_nonce(&[]).is_err());
+    }
+
+    #[test]
+    fn decrypts_token_written_by_aes_gcm_0_10() {
+        // Generated with aes-gcm 0.10.3 and the original v1 key derivation:
+        // master key [7u8; 32], nonce b"0123456789ab", no AAD.
+        // The ciphertext includes the trailing 16-byte authentication tag.
+        let ciphertext = STANDARD
+            .decode("YCwlpKljKDk2ZfOYct1hl/oJpWV+6Xl7qNGKyxwiuIc=")
+            .unwrap();
+        let (enc_key, _) = derive_subkeys(&[7u8; 32]);
+        assert_eq!(
+            decrypt_token_with_key(&enc_key.into(), &ciphertext, b"0123456789ab").unwrap(),
+            "legacy-bot-token"
+        );
     }
 
     #[test]
@@ -177,14 +196,14 @@ mod tests {
         // the CONFIG-backed singleton) to keep this test independent of env vars.
         let master = [9u8; 32];
         let (enc_key, _hmac_key) = derive_subkeys(&master);
-        let key = *Key::<Aes256Gcm>::from_slice(&enc_key);
+        let key = enc_key.into();
         let cipher = Aes256Gcm::new(&key);
 
         let plaintext = "super-secret-bot-token";
 
-        let nonce1 = Aes256Gcm::generate_nonce(&mut OsRng);
+        let nonce1 = TokenNonce::generate();
         let ct1 = cipher.encrypt(&nonce1, plaintext.as_bytes()).unwrap();
-        let nonce2 = Aes256Gcm::generate_nonce(&mut OsRng);
+        let nonce2 = TokenNonce::generate();
         let ct2 = cipher.encrypt(&nonce2, plaintext.as_bytes()).unwrap();
 
         // Random nonces => different ciphertexts/nonces for identical plaintext.
