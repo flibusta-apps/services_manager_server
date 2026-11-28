@@ -111,6 +111,14 @@ mod tests {
     // Use fixed test keys instead of the env-backed CONFIG/TOKEN_CRYPTO singleton.
 
     #[test]
+    fn existing_padded_standard_base64_key_decodes_to_the_same_bytes() {
+        // Synthetic 32-byte key encoded with base64 0.22's STANDARD engine.
+        let encoded = "+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s=";
+        assert_eq!(STANDARD.decode(encoded).unwrap(), [0xfb; 32]);
+        assert!(STANDARD.decode(encoded.trim_end_matches('=')).is_err());
+    }
+
+    #[test]
     fn nonce_length_is_checked() {
         assert!(checked_nonce(&[0u8; 12]).is_ok());
         assert!(checked_nonce(&[0u8; 11]).is_err());
