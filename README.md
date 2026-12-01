@@ -38,10 +38,12 @@ Startup runs migrations through `20260806120000_encrypt_tokens_at_rest`, then
 backfills legacy plaintext tokens using the existing AES-GCM/HMAC implementation,
 and only then runs the guarded `20260806130000_drop_legacy_plaintext_token` and
 remaining migrations. A migration advisory lock covers this entire sequence.
-The backfill is restart-safe and skipped when the plaintext column is already
-gone. Rows missing any encrypted field are rebuilt from their plaintext token;
-rows with no recoverable plaintext remain subject to the unchanged guard, which
-aborts startup rather than dropping their data.
+Before the drop, startup decrypts and verifies the HMAC of every row and
+compares the result with its legacy plaintext when present. A failure aborts
+startup and rolls back the backfill and drop. An exclusive table lock covers
+verification through the drop. Once the legacy column is gone, startup skips
+this stage. Upgrade through application startup, not `sqlx migrate run`, which
+cannot perform the cryptographic verification.
 
 The original backfill shipped in commit `90e60cca08bc6dc1cd0bb18bd6b6e18e656f5fc0`
 and was removed in `be80bc8c39e515599436d5be8d1d6574aa328539`; it is now restored
@@ -49,7 +51,8 @@ with the ordering required for direct upgrades from a populated plaintext schema
 
 ## Behavior notes
 
-- `GET /` returns 500 (logging the offending row id) if any token cannot be decrypted, rather than omitting it: book_bot treats bots missing from the list as deleted.
+- `GET /` returns only approved bots. It logs the ID of any row whose token cannot be decrypted and omits that row. book_bot treats omitted bots as absent from the registry.
+- Legacy `pending` and `blocked` statuses are preserved and never auto-approved. The write API continues to accept only `approved` as a status. Legacy `buffer` maps to `cache` (the copy/cache mode, not `original`).
 - Requests time out after 10s; DB `statement_timeout`=10s, `lock_timeout`=5s.
 
 ## Tests

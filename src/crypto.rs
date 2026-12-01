@@ -69,7 +69,11 @@ pub struct EncryptedToken {
 }
 
 pub fn encrypt_token(plaintext: &str) -> EncryptedToken {
-    let cipher = Aes256Gcm::new(&TOKEN_CRYPTO.enc_key);
+    encrypt_with_key(&TOKEN_CRYPTO.enc_key, plaintext)
+}
+
+fn encrypt_with_key(key: &Key<Aes256Gcm>, plaintext: &str) -> EncryptedToken {
+    let cipher = Aes256Gcm::new(key);
     let nonce = TokenNonce::generate();
     let ciphertext = cipher
         .encrypt(&nonce, plaintext.as_bytes())
@@ -78,6 +82,12 @@ pub fn encrypt_token(plaintext: &str) -> EncryptedToken {
         ciphertext,
         nonce: nonce.to_vec(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn encrypt_token_with_other_key(plaintext: &str) -> EncryptedToken {
+    let (key, _) = derive_subkeys(&[7; 32]);
+    encrypt_with_key(&key.into(), plaintext)
 }
 
 pub fn decrypt_token(ciphertext: &[u8], nonce: &[u8]) -> Result<String, String> {
