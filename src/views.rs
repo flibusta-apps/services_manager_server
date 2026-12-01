@@ -145,25 +145,29 @@ impl ServiceRow {
     }
 }
 
-async fn get_services(db: Database) -> Result<impl IntoResponse, AppError> {
-    let rows = sqlx::query_as!(
-        ServiceRow,
+async fn get_services(db: Database) -> Result<Json<Vec<Service>>, AppError> {
+    // book_bot does not read `status`; never give it pending or blocked bots.
+    let rows = sqlx::query_as::<_, ServiceRow>(
         r#"
-        SELECT id, token_ciphertext AS "token_ciphertext!", token_nonce AS "token_nonce!", "user", status, created_time, cache, username FROM services
-        "#
+        SELECT id, token_ciphertext, token_nonce, "user", status, created_time, cache, username
+        FROM services WHERE status = 'approved'
+        "#,
     )
     .fetch_all(&db.0)
     .await?;
 
-    // Rows that fail to decrypt are NOT skipped: book_bot treats bots absent from
-    // this list as deleted and would stop them. We fail the request (500) instead,
-    // and the error log identifies the offending row id.
     let services: Vec<Service> = rows
         .into_iter()
-        .map(|row| row.try_into_service())
-        .collect::<Result<Vec<_>, _>>()?;
+        .filter_map(|row| match row.try_into_service() {
+            Ok(service) => Some(service),
+            Err(error) => {
+                tracing::error!(%error, "skipping service with unreadable token");
+                None
+            }
+        })
+        .collect();
 
-    Ok(Json(services).into_response())
+    Ok(Json(services))
 }
 
 async fn get_service(Path(id): Path<i32>, db: Database) -> Result<impl IntoResponse, AppError> {
@@ -485,6 +489,41 @@ pub fn get_router(client: PgPool) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn list_returns_only_approved_decryptable_bots(pool: PgPool) {
+        crate::db::tests::init_test_crypto();
+        for (user, status, unreadable) in [
+            (1_i64, "approved", false),
+            (2, "approved", true),
+            (3, "pending", false),
+            (4, "blocked", false),
+        ] {
+            let token = format!("test-token-{user}");
+            let encrypted = if unreadable {
+                crate::crypto::encrypt_token_with_other_key(&token)
+            } else {
+                crate::crypto::encrypt_token(&token)
+            };
+            sqlx::query(
+                r#"INSERT INTO services (token_ciphertext, token_nonce, token_hmac, "user", status, cache, username)
+                   VALUES ($1, $2, $3, $4, $5, 'cache', 'test_bot')"#,
+            )
+            .bind(encrypted.ciphertext)
+            .bind(encrypted.nonce)
+            .bind(crate::crypto::hmac_token(&token))
+            .bind(user)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let Ok(Json(services)) = get_services(Extension(pool)).await else {
+            panic!("list failed instead of skipping unreadable row");
+        };
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].token, "test-token-1");
+    }
 
     fn make_valid_data() -> CreateServiceData {
         CreateServiceData {

@@ -1,19 +1,21 @@
 use crate::config::CONFIG;
 
 use sqlx::{
-    migrate::{Migrate, Migrator},
+    migrate::{Migrate, MigrateError, Migrator},
     postgres::{PgConnectOptions, PgPoolOptions},
     Connection, PgConnection, PgPool,
 };
+use subtle::ConstantTimeEq;
 use tracing::info;
 
 const ENCRYPTED_COLUMNS_VERSION: i64 = 20260806120000;
+const DROP_PLAINTEXT_VERSION: i64 = 20260806130000;
 
-fn backfill_migrator(migrator: &Migrator) -> Migrator {
+fn migrator_through(migrator: &Migrator, version: i64) -> Migrator {
     Migrator {
         migrations: migrator
             .iter()
-            .filter(|migration| migration.version <= ENCRYPTED_COLUMNS_VERSION)
+            .filter(|migration| migration.version <= version)
             .cloned()
             .collect::<Vec<_>>()
             .into(),
@@ -26,35 +28,24 @@ fn backfill_migrator(migrator: &Migrator) -> Migrator {
 
 pub async fn run_migrations(pool: &PgPool) {
     info!("Running database migrations...");
-    let mut conn = pool
-        .acquire()
+    try_run_migrations(pool)
         .await
-        .expect("Failed to acquire migration connection");
-    // Hold SQLx's own migration lock across BOTH migrators and the Rust backfill.
-    // Otherwise concurrent startups could drop `token` while another is reading it.
-    conn.lock()
-        .await
-        .expect("Failed to lock database migrations");
-    let mut migrator = sqlx::migrate!("./migrations");
-    migrator.set_locking(false);
-    backfill_migrator(&migrator)
-        .run(&mut *conn)
-        .await
-        .expect("Failed to run migrations before token backfill");
-    backfill_token_encryption(&mut conn)
-        .await
-        .expect("Failed to backfill legacy token encryption");
-    migrator
-        .run(&mut *conn)
-        .await
-        .expect("Failed to run migrations");
-    conn.unlock()
-        .await
-        .expect("Failed to unlock database migrations");
+        .expect("Failed to run database migrations");
     info!("Database migrations completed successfully");
 }
 
-async fn backfill_token_encryption(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+async fn try_run_migrations(pool: &PgPool) -> Result<(), MigrateError> {
+    let mut conn = pool.acquire().await?;
+    // Don't return a session to the pool with a lock held on error/cancellation.
+    conn.close_on_drop();
+    // Hold SQLx's own migration lock across all stages.
+    // Otherwise concurrent startups could drop `token` while another is reading it.
+    conn.lock().await?;
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_locking(false);
+    migrator_through(&migrator, ENCRYPTED_COLUMNS_VERSION)
+        .run(&mut *conn)
+        .await?;
     // Runtime queries are intentional: the legacy column is absent from the
     // current schema/offline cache, and must never be queried after finalization.
     let has_plaintext: bool = sqlx::query_scalar(
@@ -63,21 +54,32 @@ async fn backfill_token_encryption(conn: &mut PgConnection) -> Result<(), sqlx::
     )
     .fetch_one(&mut *conn)
     .await?;
-    if !has_plaintext {
-        return Ok(());
+    if has_plaintext {
+        let mut tx = conn.begin().await?;
+        // Keep the verified rows unchanged until the legacy column is gone.
+        // Take the lock needed for DROP COLUMN up front, avoiding a lock upgrade.
+        sqlx::query("LOCK TABLE services IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        backfill_token_encryption(&mut tx).await?;
+        verify_token_encryption(&mut tx).await?;
+        migrator_through(&migrator, DROP_PLAINTEXT_VERSION)
+            .run(&mut *tx)
+            .await?;
+        tx.commit().await?;
     }
+    migrator.run(&mut *conn).await?;
+    conn.unlock().await?;
+    Ok(())
+}
 
+async fn backfill_token_encryption(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     info!("Checking for legacy plaintext tokens to encrypt...");
-    let mut tx = conn.begin().await?;
-    // Prevent concurrent writes while rebuilding partially populated rows.
-    sqlx::query("LOCK TABLE services IN EXCLUSIVE MODE")
-        .execute(&mut *tx)
-        .await?;
     let rows: Vec<(i32, String)> = sqlx::query_as(
         "SELECT id, token FROM services WHERE token IS NOT NULL AND \
          (token_ciphertext IS NULL OR token_nonce IS NULL OR token_hmac IS NULL)",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     info!(
         "Backfilling encrypted token columns for {} service(s)",
@@ -93,11 +95,50 @@ async fn backfill_token_encryption(conn: &mut PgConnection) -> Result<(), sqlx::
         .bind(encrypted.nonce)
         .bind(hmac)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
-    tx.commit().await?;
     info!("Token encryption backfill complete");
+    Ok(())
+}
+
+async fn verify_token_encryption(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct TokenRow {
+        id: i32,
+        token: Option<String>,
+        token_ciphertext: Option<Vec<u8>>,
+        token_nonce: Option<Vec<u8>>,
+        token_hmac: Option<Vec<u8>>,
+    }
+
+    let rows = sqlx::query_as::<_, TokenRow>(
+        "SELECT id, token, token_ciphertext, token_nonce, token_hmac FROM services",
+    )
+    .fetch_all(conn)
+    .await?;
+    for row in rows {
+        let fail = |reason| {
+            sqlx::Error::Protocol(format!(
+                "cannot drop legacy token column: service id={}: {reason}",
+                row.id
+            ))
+        };
+        let (Some(ciphertext), Some(nonce), Some(hmac)) =
+            (row.token_ciphertext, row.token_nonce, row.token_hmac)
+        else {
+            return Err(fail("missing encrypted token fields"));
+        };
+        let token = crate::crypto::decrypt_token(&ciphertext, &nonce)
+            .map_err(|_| fail("encrypted token could not be decrypted"))?;
+        if !bool::from(crate::crypto::hmac_token(&token).ct_eq(&hmac)) {
+            return Err(fail("token HMAC mismatch"));
+        }
+        // Transitional writers may have inserted encrypted-only rows.
+        if row.token.is_some_and(|legacy| legacy != token) {
+            return Err(fail("decrypted token does not match legacy plaintext"));
+        }
+    }
     Ok(())
 }
 
@@ -133,10 +174,10 @@ pub async fn get_pg_pool() -> PgPool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn init_test_crypto() {
+    pub(crate) fn init_test_crypto() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             // Only these DB tests use the env-backed singleton. Initialize it
@@ -226,10 +267,11 @@ mod tests {
         for (index, token) in TOKENS.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO services (token, \"user\", status, created_time, cache, username) \
-                 VALUES ($1, $2, 'approved', now(), 'original', 'test_bot')",
+                 VALUES ($1, $2, $3, now(), 'buffer', 'test_bot')",
             )
             .bind(token)
             .bind(index as i64)
+            .bind(["pending", "blocked"][index])
             .execute(pool)
             .await
             .unwrap();
@@ -237,7 +279,10 @@ mod tests {
         if partial {
             // The transitional schema permits partial encrypted state. Leave
             // row one fully plaintext and give row two only its ciphertext.
-            backfill_migrator(&full).run(pool).await.unwrap();
+            migrator_through(&full, ENCRYPTED_COLUMNS_VERSION)
+                .run(pool)
+                .await
+                .unwrap();
             let encrypted = crate::crypto::encrypt_token(TOKENS[1]);
             sqlx::query("UPDATE services SET token_ciphertext = $1 WHERE token = $2")
                 .bind(encrypted.ciphertext)
@@ -248,6 +293,18 @@ mod tests {
         }
         run_migrations(pool).await;
         assert_upgraded_tokens(pool).await;
+        let values: Vec<(String, String)> =
+            sqlx::query_as("SELECT status, cache FROM services ORDER BY id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            values,
+            [
+                ("pending".into(), "cache".into()),
+                ("blocked".into(), "cache".into())
+            ]
+        );
     }
 
     #[sqlx::test(migrations = false)]
@@ -258,6 +315,69 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn partially_encrypted_schema_upgrades_to_latest(pool: PgPool) {
         upgrade_legacy_fixture(&pool, true).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn wrong_key_for_fully_encrypted_row_preserves_plaintext(pool: PgPool) {
+        init_test_crypto();
+        let migrator = sqlx::migrate!("./migrations");
+        migrator_through(&migrator, ENCRYPTED_COLUMNS_VERSION)
+            .run(&pool)
+            .await
+            .unwrap();
+        let encrypted = crate::crypto::encrypt_token_with_other_key(TOKENS[0]);
+        sqlx::query(
+            "INSERT INTO services (token, token_ciphertext, token_nonce, token_hmac, \"user\", status, created_time, cache, username) \
+             VALUES ($1, $2, $3, $4, 1, 'approved', now(), 'cache', 'test_bot')",
+        )
+        .bind(TOKENS[0])
+        .bind(encrypted.ciphertext)
+        .bind(encrypted.nonce)
+        .bind(crate::crypto::hmac_token(TOKENS[0]))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let error = try_run_migrations(&pool).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("encrypted token could not be decrypted"));
+        let plaintext: String = sqlx::query_scalar("SELECT token FROM services")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(plaintext, TOKENS[0]);
+        let drop_applied: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = $1)")
+                .bind(DROP_PLAINTEXT_VERSION)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!drop_applied);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn upgrades_schema_with_historical_checks_already_applied(pool: PgPool) {
+        let mut historical = sqlx::migrate!("./migrations");
+        historical.migrations = historical
+            .iter()
+            .filter(|migration| migration.version != 20260806145000)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        historical.run(&pool).await.unwrap();
+
+        run_migrations(&pool).await;
+        assert_latest_schema(&pool).await;
+        let statuses: Vec<String> = sqlx::query_scalar(
+            "INSERT INTO services (token_ciphertext, token_nonce, token_hmac, \"user\", status, cache, username) \
+             VALUES ('a', 'b', 'c', 1, 'pending', 'cache', 'pending_bot'), \
+                    ('d', 'e', 'f', 1, 'blocked', 'cache', 'blocked_bot') RETURNING status",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(statuses, ["pending", "blocked"]);
     }
 
     #[sqlx::test(migrations = false)]
@@ -283,7 +403,7 @@ mod tests {
     #[test]
     fn backfill_stage_stops_before_guard_and_preserves_checksums() {
         let full = sqlx::migrate!("./migrations");
-        let stage = backfill_migrator(&full);
+        let stage = migrator_through(&full, ENCRYPTED_COLUMNS_VERSION);
         assert_eq!(
             stage.iter().last().unwrap().version,
             ENCRYPTED_COLUMNS_VERSION
