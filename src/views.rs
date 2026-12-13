@@ -490,6 +490,61 @@ pub fn get_router(client: PgPool) -> Router {
 mod tests {
     use super::*;
 
+    fn test_router() -> Router {
+        // The Prometheus layer installs a process-wide recorder; reuse this router.
+        static ROUTER: std::sync::OnceLock<Router> = std::sync::OnceLock::new();
+        ROUTER
+            .get_or_init(|| {
+                crate::db::tests::init_test_crypto();
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://postgres:unused@localhost/unused")
+                    .unwrap();
+                get_router(pool)
+            })
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn metrics_exports_http_requests_with_route_label() {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+
+        let app = test_router();
+        // Exercise a matched application route without a database call.
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri("/1/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(
+                        http::header::AUTHORIZATION,
+                        metrics_key(&CONFIG.api_key, CONFIG.metrics_api_key.as_deref()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let metrics = std::str::from_utf8(&body).unwrap();
+        assert!(
+            metrics.lines().any(|line| {
+                line.starts_with("axum_http_requests_total{")
+                    && line.contains("endpoint=\"/{id}/\"")
+                    && line.contains("method=\"GET\"")
+                    && line.contains("status=\"401\"")
+            }),
+            "expected a request counter with the application route label, got:\n{metrics}"
+        );
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn list_returns_only_approved_decryptable_bots(pool: PgPool) {
         crate::db::tests::init_test_crypto();
