@@ -100,4 +100,4 @@ jobs:
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           BOTS_MANAGER_SERVER_TAG: ${{ github.sha }}
-        run: curl -fsS --retry 3 --max-time 30 -X POST "${WEBHOOK_URL}?BOTS_MANAGER_SERVER_TAG=${BOTS_MANAGER_SERVER_TAG}"
+        run: curl -fsS --connect-timeout 10 --max-time 30 --retry 10 --retry-delay 30 --retry-connrefused -X POST "${WEBHOOK_URL}?BOTS_MANAGER_SERVER_TAG=${BOTS_MANAGER_SERVER_TAG}"
